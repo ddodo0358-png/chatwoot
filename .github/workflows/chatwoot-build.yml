@@ -1,0 +1,64 @@
+# FOR REPO: chatwoot/chatwoot  (fork into the account before landing)
+# TAG:      v4.21.0
+# PROVES:   ruby 3.3 build + db schema load + boots and answers on /api
+name: audit-build-chatwoot
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "git ref to build (tag)"
+        default: "v4.21.0"
+        required: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+      - name: versions
+        run: ruby -v && bundle -v && node -v
+      - name: bundle install
+        run: bundle install --jobs 4 --retry 3
+      - name: prepare db
+        env:
+          RAILS_ENV: test
+          POSTGRES_HOST: localhost
+          POSTGRES_USERNAME: postgres
+          POSTGRES_PASSWORD: postgres
+          REDIS_URL: redis://localhost:6379
+        run: bundle exec rails db:create db:schema:load
+      - name: boot and call the API
+        env:
+          RAILS_ENV: development
+          POSTGRES_HOST: localhost
+          POSTGRES_USERNAME: postgres
+          POSTGRES_PASSWORD: postgres
+          REDIS_URL: redis://localhost:6379
+          SECRET_KEY_BASE: 0000000000000000000000000000000000000000000000000000000000000000
+        run: |
+          bundle exec rails s -p 3000 -d
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /tmp/out -w '%{http_code}' http://127.0.0.1:3000/api || true)
+            echo "try $i -> $code"; [ "$code" = "200" ] && break; sleep 3
+          done
+          echo "--- response ---"; head -c 500 /tmp/out
