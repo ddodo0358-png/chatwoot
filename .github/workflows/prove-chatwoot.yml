@@ -30,15 +30,19 @@ jobs:
           sed -i 's|^      - POSTGRES_PASSWORD=$|      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}|' docker-compose.production.yaml
           echo "--- postgres block after the edit:"
           sed -n '/^  postgres:/,/^  redis:/p' docker-compose.production.yaml | grep -E 'POSTGRES_' 
-          cat > .env <<EOF
-          SECRET_KEY_BASE=$(openssl rand -hex 64)
-          POSTGRES_PASSWORD=$(openssl rand -hex 16)
-          POSTGRES_USER=postgres
-          POSTGRES_DB=chatwoot
-          REDIS_PASSWORD=$(openssl rand -hex 16)
-          FRONTEND_URL=http://localhost:3000
-          RAILS_ENV=production
-          EOF
+          # Keep the shipped .env (it already carries POSTGRES_HOST/USERNAME and the rest the
+          # entrypoint needs) and override only the secrets. Overwriting it wholesale left
+          # POSTGRES_HOST empty and rails looped on `pg_isready -h -p 5432 -U`.
+          cp deploy/../.env.example .env 2>/dev/null || true
+          [ -s .env ] || cp .env.example .env 2>/dev/null || true
+          sed -i "s|^SECRET_KEY_BASE=.*|SECRET_KEY_BASE=$(openssl rand -hex 64)|" .env
+          sed -i "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$(openssl rand -hex 16)|" .env
+          sed -i "s|^REDIS_PASSWORD=.*|REDIS_PASSWORD=$(openssl rand -hex 16)|" .env
+          grep -q '^POSTGRES_HOST=' .env || echo 'POSTGRES_HOST=postgres' >> .env
+          grep -q '^POSTGRES_USERNAME=' .env || echo 'POSTGRES_USERNAME=postgres' >> .env
+          grep -q '^POSTGRES_DATABASE=' .env || echo 'POSTGRES_DATABASE=chatwoot' >> .env
+          grep -q '^RAILS_ENV=' .env || echo 'RAILS_ENV=production' >> .env
+          echo "--- .env keys:"; cut -d= -f1 .env | sort | tr '\n' ' '; echo
           echo "wrote .env with keys: $(cut -d= -f1 .env | tr '\n' ' ')"
 
       - name: Start the stack
