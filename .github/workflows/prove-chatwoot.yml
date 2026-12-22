@@ -1,0 +1,76 @@
+name: app-chatwoot
+
+# Installs Chatwoot and proves it starts. Runs on a GitHub runner because the box cannot:
+# Chatwoot is a Rails app that needs Ruby, Postgres, Redis and a Node asset build, and the
+# agent box has no Ruby (no openssl/libyaml/readline headers to build it against), no Redis,
+# no root and 1.9 GB of RAM. See apps/chatwoot/README.md for the pinned version.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'apps/chatwoot/**'
+      - '.github/workflows/app-chatwoot.yml'
+
+jobs:
+  install-and-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out Chatwoot at the pinned release
+        run: git clone --depth 1 --branch v4.21.0 https://github.com/chatwoot/chatwoot.git /tmp/chatwoot
+
+      - name: Pin the image tag and write the env
+        run: |
+          cd /tmp/chatwoot
+          echo "commit: $(git rev-parse HEAD)"
+          sed -i 's|image: chatwoot/chatwoot:latest|image: chatwoot/chatwoot:v4.21.0|' docker-compose.production.yaml
+          # upstream ships "- POSTGRES_PASSWORD=" with a comment asking you to fill it in;
+          # .env alone is not enough because that literal empty value overrides it
+          sed -i 's|^      - POSTGRES_PASSWORD=$|      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}|' docker-compose.production.yaml
+          echo "--- postgres block after the edit:"
+          sed -n '/^  postgres:/,/^  redis:/p' docker-compose.production.yaml | grep -E 'POSTGRES_' 
+          cat > .env <<EOF
+          SECRET_KEY_BASE=$(openssl rand -hex 64)
+          POSTGRES_PASSWORD=$(openssl rand -hex 16)
+          POSTGRES_USER=postgres
+          POSTGRES_DB=chatwoot
+          REDIS_PASSWORD=$(openssl rand -hex 16)
+          FRONTEND_URL=http://localhost:3000
+          RAILS_ENV=production
+          EOF
+          echo "wrote .env with keys: $(cut -d= -f1 .env | tr '\n' ' ')"
+
+      - name: Start the stack
+        run: |
+          cd /tmp/chatwoot
+          docker compose -f docker-compose.production.yaml up -d
+          docker compose -f docker-compose.production.yaml ps
+
+      - name: Wait for the rails service to finish preparing the database
+        run: |
+          cd /tmp/chatwoot
+          for i in $(seq 1 60); do
+            if docker compose -f docker-compose.production.yaml logs rails 2>&1 | grep -qiE 'puma.*listening|Listening on|Ready to receive'; then
+              echo "rails up after $((i*10))s"
+              break
+            fi
+            sleep 10
+          done
+          docker compose -f docker-compose.production.yaml logs --tail=80 rails
+
+      - name: Smoke test over HTTP
+        run: |
+          code=$(curl -sS -o /tmp/page.html -w '%{http_code}' \
+            --retry 24 --retry-delay 10 --retry-all-errors http://localhost:3000/api)
+          echo "HTTP $code"
+          echo "bytes: $(wc -c < /tmp/page.html)"
+          head -c 300 /tmp/page.html; echo
+          test "$code" = "200"
+
+      - name: Dump the stack logs
+        if: always()
+        run: |
+          cd /tmp/chatwoot || exit 0
+          docker compose -f docker-compose.production.yaml ps || true
+          docker compose -f docker-compose.production.yaml logs --tail=150 || true
